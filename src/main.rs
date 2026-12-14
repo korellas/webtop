@@ -176,16 +176,17 @@ fn spawn_collector(state: Arc<AppState>, db: Arc<MetricsDb>) {
 
     std::thread::spawn(move || {
         let mut collector = MetricsCollector::with_db(Some(db));
-        loop {
-            let started = std::time::Instant::now();
-            let snapshot = collector.collect();
-            if tx.send(snapshot).is_err() {
-                break; // receiver dropped — main process is shutting down
-            }
-            let delay = next_collector_delay(activity_tx.receiver_count() > 0, started.elapsed());
+        // The first IOReport read warms up the sampler before the cadence starts.
+        let mut snapshot = collector.collect();
+        let mut elapsed = std::time::Duration::ZERO;
+        while tx.send(snapshot).is_ok() {
+            let delay = next_collector_delay(activity_tx.receiver_count() > 0, elapsed);
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
+            let started = std::time::Instant::now();
+            snapshot = collector.collect();
+            elapsed = started.elapsed();
         }
     });
 

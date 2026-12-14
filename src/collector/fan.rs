@@ -1,9 +1,7 @@
 //! Fan-speed sampling via Apple SMC.
 //!
-//! macmon's `Sampler::get_metrics()` already reports CPU/GPU temperature
-//! and power, but it doesn't expose fan keys. Its `sources::SMC` binding
-//! is `pub` though, so we open our own SMC connection and read the
-//! well-known fan keys directly:
+//! Read fan keys independently so RPM remains available if the IOReport
+//! sampler fails to initialize.
 //!
 //!   • `FNum` (UInt8) — total number of fans (0 on fanless Macs like
 //!     the MacBook Air).
@@ -11,10 +9,6 @@
 //!     report this as a 4-byte little-endian `flt ` (IEEE-754 single).
 //!     Intel-era fixed-point types (`fpe2`, `fp1f`) are also handled so
 //!     we degrade gracefully on older hardware.
-//!
-//! We sample every collector tick — a single `IOConnectCallStructMethod`
-//! per fan key is sub-millisecond, far cheaper than the 1-second IOReport
-//! window macmon already pays for.
 //!
 //! GPU die temperature was tried here previously and removed: on
 //! M3 / M3 Ultra / M4, the `Tg*` SMC keys are idle-gated and only

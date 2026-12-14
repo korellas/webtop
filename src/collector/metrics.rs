@@ -5,7 +5,9 @@ use crate::storage::db::MetricsDb;
 use chrono::{Datelike, Local};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
+use sysinfo::{
+    CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System,
+};
 
 /// Meta keys used to persist small scalars across process restarts.
 const META_ENERGY_WH: &str = "energy_session_wh";
@@ -69,12 +71,11 @@ impl MetricsCollector {
     /// Construct a collector that will persist cross-restart scalars
     /// (notably `energy_session_wh`) into the provided DB.
     pub fn with_db(db: Option<Arc<MetricsDb>>) -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-        sys.refresh_all();
 
-        let disks = Disks::new_with_refreshed_list();
+        let disks = Disks::new();
         let networks = Networks::new_with_refreshed_list();
 
         let (net_rx, net_tx) = Self::total_network(&networks);
@@ -174,30 +175,22 @@ impl MetricsCollector {
     }
 
     pub fn collect(&mut self) -> SystemSnapshot {
-        // Narrow, not `refresh_all()`. Everything this function reads out of
-        // `sys` is here: global and per-core CPU usage, memory and swap, and
-        // host memory. `refresh_all()` additionally
-        // re-read the command line, executable path, working directory,
-        // environment and owning user of every process on the machine —
-        // roughly 900 of them, every two seconds — and none of that is used.
-        // Process identity comes from the lower-frequency `ps` sample below;
-        // disk throughput comes from IOBlockStorageDriver kernel counters.
+        // macmon waits for the first sample, then measures the full interval
+        // since the previous one. Read byte counters after that initial wait
+        // so their deltas cover the same interval as the snapshot timestamps.
+        let metrics = self.sampler.as_mut().and_then(|s| s.get_metrics(1000).ok());
+
         self.sys.refresh_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
                 .with_memory(MemoryRefreshKind::everything()),
         );
 
-        // The disk list feeds exactly one number pair — the root volume's
-        // used/total — and that is not a two-second quantity. Refreshing it
-        // walks every mounted volume through CoreFoundation URL property
-        // reads, which was the single largest non-sleeping item in the
-        // collector's profile. Read/write *rates* are unaffected: they come
-        // from per-process disk deltas above, not from here.
         self.ticks_since_disk_refresh += 1;
         if self.ticks_since_disk_refresh >= DISK_REFRESH_TICKS {
             self.ticks_since_disk_refresh = 0;
-            self.disks.refresh(true);
+            self.disks
+                .refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
         }
 
         self.networks.refresh(true);
@@ -270,48 +263,32 @@ impl MetricsCollector {
         // format / DB-schema stability.
         let gpu_temp_c = 0.0f32;
 
-        if let Some(ref mut sampler) = self.sampler {
-            // Sample for ~1 s: `macmon::Sampler::get_metrics` averages the
-            // IOReport CPU / GPU power counters across the window. Short
-            // windows (e.g. 100 ms) are unreliable — individual deltas can
-            // come back as all-CPU one tick and near-zero the next, which
-            // makes the Power breakdown appear to oscillate between CPU
-            // and "other" even though sys_power stays flat. The longer
-            // window hands us a stable per-subsystem average.
-            //
-            // This call blocks for the full window. The collector loop accounts
-            // for that elapsed time when sleeping to its target cadence.
-            if let Ok(m) = sampler.get_metrics(1000) {
-                // macmon returns utilization as a 0-1 ratio — scale to 0-100%.
-                gpu_usage = (m.gpu_usage.1 * 100.0).clamp(0.0, 100.0);
-                power_cpu_w = m.cpu_power.max(0.0).min(500.0);
-                power_gpu_w = m.gpu_power.max(0.0).min(500.0);
+        if let Some(m) = metrics {
+            // macmon returns utilization as a 0-1 ratio — scale to 0-100%.
+            gpu_usage = (m.gpu_scaled_ratio * 100.0).clamp(0.0, 100.0);
+            power_cpu_w = m.cpu_power.max(0.0).min(500.0);
+            power_gpu_w = m.gpu_power.max(0.0).min(500.0);
 
-                // Prefer system-wide SMC reading (sys_power) when available —
-                // it includes DRAM, display, Wi-Fi, SoC fabric, etc.
-                // Fall back to cpu + gpu + ane when SMC is unreadable.
-                let system_w = if m.sys_power > 0.0 {
-                    m.sys_power
-                } else {
-                    m.cpu_power + m.gpu_power + m.ane_power
-                };
-                power_total_w = system_w.max(0.0).min(500.0);
-                power_other_w = (power_total_w - power_cpu_w - power_gpu_w).max(0.0);
+            // Prefer system-wide SMC reading (sys_power) when available —
+            // it includes DRAM, display, Wi-Fi, SoC fabric, etc.
+            // Fall back to cpu + gpu + ane when SMC is unreadable.
+            let system_w = if m.sys_power > 0.0 {
+                m.sys_power
+            } else {
+                m.cpu_power + m.gpu_power + m.ane_power
+            };
+            power_total_w = system_w.max(0.0).min(500.0);
+            power_other_w = (power_total_w - power_cpu_w - power_gpu_w).max(0.0);
 
-                // macmon pcpu/ecpu usage: use if non-zero, else fall back to sysinfo
-                let p = (m.pcpu_usage.1 * 100.0).clamp(0.0, 100.0);
-                let e = (m.ecpu_usage.1 * 100.0).clamp(0.0, 100.0);
-                if p > 0.0 || e > 0.0 {
-                    cpu_p_cores = p;
-                    cpu_e_cores = e;
-                }
-
-                // CPU die temperature — macmon's mean of `Tp*`/`Te*`/`Ts*`
-                // (and `TPD*` on M4) works reliably. 0.0 means
-                // "unavailable" and we clamp absurd readings to keep the
-                // y-axis sane.
-                cpu_temp_c = sanitize_temp(m.temp.cpu_temp_avg);
+            // Keep sysinfo readings when both clusters are unavailable.
+            let p = (m.pcpu_scaled_ratio * 100.0).clamp(0.0, 100.0);
+            let e = (m.ecpu_scaled_ratio * 100.0).clamp(0.0, 100.0);
+            if p > 0.0 || e > 0.0 {
+                cpu_p_cores = p;
+                cpu_e_cores = e;
             }
+
+            cpu_temp_c = sanitize_temp(m.temp.cpu_temp_avg);
         }
 
         // Fan speed — SMC keys `FNum` + `F{i}Ac`. Cheap; skip silently if
@@ -323,13 +300,6 @@ impl MetricsCollector {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
 
-        // Stamp the snapshot **after** the macmon 1-second IOReport window
-        // closes — i.e. the moment the data is "crystallised". Stamping at
-        // the start of collect would put the timestamp ~1.2 s in the past
-        // by the time the WS subscriber receives the frame, leaving the
-        // chart line ending well short of the right edge while the card
-        // (which shows the same value) appears live. End-stamping aligns
-        // the chart tail with the X-axis "now" so card and chart match.
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
